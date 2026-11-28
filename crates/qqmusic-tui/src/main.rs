@@ -8,11 +8,11 @@ use futures::StreamExt as _;
 use qqmusic_api::models::login::{QrCodeLoginEvent, QrLoginType};
 use qqmusic_api::modules::lyric::LyricOptions;
 use qqmusic_api::modules::search::{SearchOptions, SearchType};
-use qqmusic_api::modules::songlist::LIKE_DIRID;
+use qqmusic_api::modules::songlist::{LIKE_DIRID, SonglistDetailOptions};
 use qqmusic_tui::daemon;
 use qqmusic_tui::ipc::{self, IpcClient};
 use qqmusic_tui::paths::Paths;
-use qqmusic_tui::protocol::{Command, Event, Track, quality_label};
+use qqmusic_tui::protocol::{Command, Event, PlayMode, Track, quality_label};
 use serde::{Deserialize, Serialize};
 
 const USAGE: &str = "\
@@ -20,9 +20,14 @@ const USAGE: &str = "\
   qqm daemon                         前台运行后台播放守护进程
   qqm ctl <指令>                     控制播放与 QQ 音乐 API:
     toggle | play | pause | next | prev | stop | quit
-    status [--json] | volume <0-100>
+    status [--json] | volume <0-100> | seek <ms>
+    mode <order|loop|single|shuffle|next>
     search <关键词>                  搜索单曲并输出 JSON 数组
+    lyric <song_mid>                 拉取 LRC 同步歌词 JSON 数组
     liked                            拉取「我喜欢的音乐」JSON 数组
+    playlists                        拉取自建与收藏歌单 JSON 数组
+    playlist <tid>                   拉取指定歌单歌曲 JSON 数组
+    recommend                        拉取猜你喜欢推荐歌曲 JSON 数组
     like <song_id> <song_type>       收藏歌曲到「我喜欢」
     unlike <song_id> <song_type>     从「我喜欢」移除歌曲
     play-json                        从 stdin 读取 {\"tracks\":[...],\"index\":0} 并立即播放
@@ -73,6 +78,16 @@ struct AccountSummary {
     logged_in: bool,
     musicid: i64,
     liked_ids: Vec<i64>,
+}
+
+#[derive(Serialize)]
+struct PlaylistSummary {
+    id: i64,
+    dirid: i64,
+    title: String,
+    cover: String,
+    song_count: i64,
+    kind: &'static str,
 }
 
 #[derive(Serialize)]
@@ -191,7 +206,7 @@ async fn ctl(paths: Paths, args: &[String]) -> io::Result<()> {
             if !cred.is_valid() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "尚未登录 QQ 音乐"));
             }
-            let mut pager = client.user().get_fav_song(&cred.encrypt_uin, 1, 60, None).pager(None);
+            let mut pager = client.user().get_fav_song(&cred.encrypt_uin, 1, 100, None).pager(None);
             let mut tracks = Vec::new();
             let mut seen = std::collections::HashSet::new();
             if let Some(page) = pager.next_page().await {
@@ -200,6 +215,86 @@ async fn ctl(paths: Paths, args: &[String]) -> io::Result<()> {
                     if !song.mid.is_empty() && seen.insert(song.mid.clone()) {
                         tracks.push(Track::from(song));
                     }
+                }
+            }
+            println!("{}", serde_json::to_string(&tracks).map_err(io::Error::other)?);
+            return Ok(());
+        }
+        "playlists" => {
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let cred = client.credential();
+            if !cred.is_valid() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "尚未登录 QQ 音乐"));
+            }
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Ok(created) = client.user().get_created_songlist(cred.musicid, None).send().await {
+                for item in created.playlists {
+                    let sl = item.songlist;
+                    if sl.id > 0 && !sl.title.is_empty() && seen.insert(sl.id) {
+                        out.push(PlaylistSummary {
+                            id: sl.id,
+                            dirid: sl.dirid,
+                            title: sl.title,
+                            cover: if !sl.picurl.is_empty() { sl.picurl } else { item.album_pic_url },
+                            song_count: sl.songnum,
+                            kind: "created",
+                        });
+                    }
+                }
+            }
+            let mut fav_pager = client.user().get_fav_songlist(&cred.encrypt_uin, 1, 50, None).pager(None);
+            if let Some(Ok(page)) = fav_pager.next_page().await {
+                for item in page.playlists {
+                    let sl = item.songlist;
+                    if sl.id > 0 && !sl.title.is_empty() && seen.insert(sl.id) {
+                        out.push(PlaylistSummary {
+                            id: sl.id,
+                            dirid: sl.dirid,
+                            title: sl.title,
+                            cover: if !sl.picurl.is_empty() { sl.picurl } else { item.album_pic_url },
+                            song_count: sl.songnum,
+                            kind: "fav",
+                        });
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&out).map_err(io::Error::other)?);
+            return Ok(());
+        }
+        "playlist" => {
+            let tid: i64 = extra
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "用法: qqm ctl playlist <tid>"))?;
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let opts = SonglistDetailOptions { num: 100, ..Default::default() };
+            let mut pager = client.songlist().get_detail_with(tid, opts).pager(None);
+            let mut tracks = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(page) = pager.next_page().await {
+                let page = page.map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+                for song in &page.songs {
+                    if !song.mid.is_empty() && seen.insert(song.mid.clone()) {
+                        tracks.push(Track::from(song));
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&tracks).map_err(io::Error::other)?);
+            return Ok(());
+        }
+        "recommend" => {
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let resp = client
+                .recommend()
+                .get_guess_recommend(None)
+                .send()
+                .await
+                .map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+            let mut tracks = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for song in &resp.songs {
+                if !song.mid.is_empty() && seen.insert(song.mid.clone()) {
+                    tracks.push(Track::from(song));
                 }
             }
             println!("{}", serde_json::to_string(&tracks).map_err(io::Error::other)?);
@@ -353,6 +448,43 @@ async fn ctl(paths: Paths, args: &[String]) -> io::Result<()> {
                 .filter(|v| *v <= 100)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("无效音量（需 0..=100）: {raw}")))?;
             Some(Command::SetVolume { volume })
+        }
+        "seek" => {
+            let raw = extra.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "用法: qqm ctl seek <ms>"))?;
+            let position_ms: u64 = raw
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("无效毫秒数: {raw}")))?;
+            Some(Command::Seek { position_ms })
+        }
+        "mode" => {
+            let raw = extra.unwrap_or("next").trim().to_ascii_lowercase();
+            let mut client =
+                IpcClient::connect(&paths).await.map_err(|e| io::Error::new(e.kind(), format!("播放进程未运行: {e}")))?;
+            let target = match raw.as_str() {
+                "order" => PlayMode::Order,
+                "loop" | "list" => PlayMode::Loop,
+                "single" | "one" => PlayMode::Single,
+                "shuffle" | "random" => PlayMode::Shuffle,
+                "next" | "cycle" => {
+                    let mut cur = PlayMode::Loop;
+                    while let Some(ev) = client.recv().await? {
+                        if let Event::State(st) = ev {
+                            cur = st.mode;
+                            break;
+                        }
+                    }
+                    cur.next()
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("无效循环模式 {other}（可选: order|loop|single|shuffle|next）"),
+                    ));
+                }
+            };
+            client.send(&Command::SetMode { mode: target }).await?;
+            println!("{}", serde_json::json!({ "mode": target, "label": target.label() }));
+            return Ok(());
         }
         "status" if extra.is_none() || json_output => None,
         other => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("未知指令 {other}\n\n{USAGE}"))),
