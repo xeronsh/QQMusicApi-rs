@@ -347,7 +347,7 @@ pub fn remember_search(paths: &Paths, mut history: Vec<String>, keyword: &str) -
     history.retain(|k| k != keyword);
     history.insert(0, keyword.to_string());
     history.truncate(HISTORY_LIMIT);
-    let _ = serde_json::to_string(&history).map(|text| std::fs::write(paths.search_history(), text));
+    let _ = serde_json::to_string(&history).map(|text| crate::write_private_atomic(&paths.search_history(), text.as_bytes()));
     history
 }
 

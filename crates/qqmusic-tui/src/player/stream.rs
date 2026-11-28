@@ -4,17 +4,21 @@
 //! 提供给解码器；读到尚未下载的位置时等待。
 
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::StreamExt;
 use qqmusic_api::transport::{Method, Request, Transport};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 
 /// 开始播放前至少缓冲的字节数。
 const PREBUFFER: u64 = 256 * 1024;
+/// 单首音频硬性下载上限（256 MiB），防止异常/恶意流无限占用内存。
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// 暂停状态下最多继续预读的字节数（4 MiB），避免暂停后仍把整首无损下载完。
+const PAUSE_AHEAD_CAP: u64 = 4 * 1024 * 1024;
 /// 单个音频文件下载的总超时。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
 /// 等待响应头（首包）的超时。
@@ -36,6 +40,10 @@ struct Shared {
     cond: Condvar,
     /// 解码器当前读到的位置，用于判断缓冲是否充足。
     read_pos: AtomicU64,
+    /// 播放暂停时开启下载反压：超过 `PAUSE_AHEAD_CAP` 后挂起拉流。
+    paused: AtomicBool,
+    /// 恢复播放或取消时唤醒挂起的下载任务。
+    resume: Notify,
     len: Option<u64>,
 }
 
@@ -89,6 +97,14 @@ impl StreamHandle {
         Self { shared, task: None }
     }
 
+    /// 通知下载任务当前是否处于暂停状态（暂停时仅预读少量数据，减少内存与带宽浪费）。
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Relaxed);
+        if !paused {
+            self.shared.resume.notify_waiters();
+        }
+    }
+
     /// 从头创建一个新的读取端（数据保存在内存中，用于暂停后重建解码器）。
     pub fn reader(&self) -> StreamReader {
         self.shared.read_pos.store(0, Ordering::Relaxed);
@@ -99,6 +115,7 @@ impl StreamHandle {
 impl Drop for StreamHandle {
     fn drop(&mut self) {
         self.shared.lock().cancelled = true;
+        self.shared.resume.notify_waiters();
         self.shared.cond.notify_all();
         // 下载任务可能正卡在等待下一块数据上，直接中止，立即释放连接。
         if let Some(task) = &self.task {
@@ -191,17 +208,37 @@ pub async fn open(
         return Err(format!("下载失败: HTTP {}", response.status));
     }
     let len = response.header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(len) = len
+        && len > MAX_DOWNLOAD_BYTES
+    {
+        return Err(format!("下载失败: 音频文件过大（{len} 字节，超过上限 {MAX_DOWNLOAD_BYTES} 字节）"));
+    }
 
     let shared = Arc::new(Shared { len, ..Default::default() });
-    // 按 Content-Length 一次性分配，避免边下边扩容时内存翻倍。
+    // 按 Content-Length 适度预留，避免边下边扩容时内存翻倍，同时限制单次预分配。
     if let Some(len) = len {
-        shared.lock().data.reserve_exact(usize::try_from(len).unwrap_or(0).min(256 << 20));
+        shared.lock().data.reserve(usize::try_from(len).unwrap_or(0).min(16 << 20));
     }
     let (progress_tx, mut progress_rx) = watch::channel(0u64);
     let writer = shared.clone();
     let mut body = response.body;
     let task = tokio::spawn(async move {
         let error = loop {
+            // 暂停期间已有足够缓冲则挂起拉流，避免白下整首无损。
+            while writer.paused.load(Ordering::Relaxed) {
+                let (cancelled, ahead) = {
+                    let guard = writer.lock();
+                    let read = writer.read_pos.load(Ordering::Relaxed);
+                    (guard.cancelled, (guard.data.len() as u64).saturating_sub(read))
+                };
+                if cancelled {
+                    return;
+                }
+                if ahead < PAUSE_AHEAD_CAP {
+                    break;
+                }
+                writer.resume.notified().await;
+            }
             let chunk = match tokio::time::timeout(STALL_TIMEOUT, body.next()).await {
                 Err(_) => break Some(format!("下载中断: {} 秒内没有收到数据", STALL_TIMEOUT.as_secs())),
                 Ok(None) => break None,
@@ -211,6 +248,9 @@ pub async fn open(
             let mut guard = writer.lock();
             if guard.cancelled {
                 return;
+            }
+            if (guard.data.len() as u64).saturating_add(chunk.len() as u64) > MAX_DOWNLOAD_BYTES {
+                break Some(format!("下载中断: 超过单首音频大小上限（{MAX_DOWNLOAD_BYTES} 字节）"));
             }
             guard.data.extend_from_slice(&chunk);
             let downloaded = guard.data.len() as u64;

@@ -376,7 +376,7 @@ impl LoginApi {
                 ("pt_3rd_aid", QQ_3RD_AID.into()),
             ])
             .header("Referer", PTLOGIN_REFERER);
-        let payload: RawPayload = self.client.http(spec).send().await?;
+        let payload: RawPayload = self.client.http(spec).credential(Credential::default()).send().await?;
         let qrsig = payload.cookies.get("qrsig").cloned().ok_or_else(|| Error::api_data("获取 qrsig 失败"))?;
         Ok(QrCode { data: payload.content, qr_type: QrLoginType::Qq, mimetype: "image/png".into(), identifier: qrsig })
     }
@@ -390,7 +390,7 @@ impl LoginApi {
             ("state", "STATE"),
             ("href", "https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect"),
         ]);
-        let payload: RawPayload = self.client.http(spec).send().await?;
+        let payload: RawPayload = self.client.http(spec).credential(Credential::default()).send().await?;
         let text = payload.text();
         if text.is_empty() {
             return Err(Error::api_data("获取二维码失败"));
@@ -398,7 +398,7 @@ impl LoginApi {
         let uuid = capture(&text, "uuid=", "\"", &[]).ok_or_else(|| Error::api_data("获取 uuid 失败"))?;
         let spec = HttpSpec::new(Method::Get, format!("https://open.weixin.qq.com/connect/qrcode/{uuid}"))
             .header("Referer", "https://open.weixin.qq.com/connect/qrconnect");
-        let image: RawPayload = self.client.http(spec).send().await?;
+        let image: RawPayload = self.client.http(spec).credential(Credential::default()).send().await?;
         Ok(QrCode {
             data: image.content,
             qr_type: QrLoginType::Wx,

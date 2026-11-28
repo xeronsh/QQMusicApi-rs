@@ -11,7 +11,7 @@ use crate::utils::now_secs;
 /// Serializes with snake_case field names; deserialization additionally
 /// accepts the camelCase aliases used by the QQ Music login APIs and is
 /// lenient about number/string types.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, FromJson)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, FromJson)]
 #[json(default, preprocess = "infer_login_type")]
 pub struct Credential {
     /// OpenID.
@@ -118,6 +118,32 @@ impl Credential {
     /// `uin` value used in cookies.
     pub fn uin(&self) -> String {
         if self.str_musicid.is_empty() { self.musicid.to_string() } else { self.str_musicid.clone() }
+    }
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn redact(value: &str) -> &'static str {
+            if value.is_empty() { "" } else { "[REDACTED]" }
+        }
+        f.debug_struct("Credential")
+            .field("openid", &redact(&self.openid))
+            .field("refresh_token", &redact(&self.refresh_token))
+            .field("access_token", &redact(&self.access_token))
+            .field("expired_at", &self.expired_at)
+            .field("musicid", &self.musicid)
+            .field("musickey", &redact(&self.musickey))
+            .field("unionid", &redact(&self.unionid))
+            .field("str_musicid", &self.str_musicid)
+            .field("refresh_key", &redact(&self.refresh_key))
+            .field("musickey_create_time", &self.musickey_create_time)
+            .field("key_expires_in", &self.key_expires_in)
+            .field("first_login", &self.first_login)
+            .field("bind_account_type", &self.bind_account_type)
+            .field("need_refresh_key_in", &self.need_refresh_key_in)
+            .field("encrypt_uin", &redact(&self.encrypt_uin))
+            .field("login_type", &self.login_type)
+            .finish()
     }
 }
 

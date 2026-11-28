@@ -35,9 +35,9 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// 写入配置。
+    /// 写入配置（0600 原子替换）。
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(paths.config(), text)
+        crate::write_private_atomic(&paths.config(), text.as_bytes())
     }
 }

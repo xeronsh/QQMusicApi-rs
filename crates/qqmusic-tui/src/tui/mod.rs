@@ -54,21 +54,41 @@ pub async fn run(paths: Paths, launcher: Launcher) -> io::Result<()> {
     app.check_session();
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
 
     let result = loop {
-        if let Err(e) = terminal.draw(|f| ui::draw(f, &app)) {
-            break Err(e);
+        if dirty {
+            if let Err(e) = terminal.draw(|f| ui::draw(f, &app)) {
+                break Err(e);
+            }
+            dirty = false;
         }
+        let needs_tick = app.needs_tick();
         tokio::select! {
             event = events.next() => match event {
-                Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => app.handle_key(key),
-                Some(Ok(TermEvent::Paste(text))) => app.handle_paste(&text),
+                Some(Ok(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => {
+                    app.handle_key(key);
+                    dirty = true;
+                }
+                Some(Ok(TermEvent::Paste(text))) => {
+                    app.handle_paste(&text);
+                    dirty = true;
+                }
+                Some(Ok(TermEvent::Resize(_, _))) => {
+                    dirty = true;
+                }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
             },
-            Some(msg) = rx.recv() => app.handle_msg(msg),
-            _ = tick.tick() => {}
+            Some(msg) = rx.recv() => {
+                app.handle_msg(msg);
+                dirty = true;
+            }
+            _ = tick.tick(), if needs_tick => {
+                dirty = true;
+            }
         }
         if app.quit.is_some() {
             break Ok(());

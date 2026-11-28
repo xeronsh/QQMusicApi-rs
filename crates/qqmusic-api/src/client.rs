@@ -785,8 +785,14 @@ impl Client {
     }
 
     async fn prepare_http(&self, spec: HttpSpec) -> Result<Request> {
-        let credential = spec.credential.clone().unwrap_or_else(|| self.credential());
-        let mut cookies = credential_cookies(&credential);
+        // Only auto-attach the client's stored credential cookies to trusted QQ Music / QQ HTTPS
+        // origins so arbitrary HTTP calls never leak `uin` / `qm_keyst`. Callers can still
+        // override explicitly via `spec.credential`.
+        let mut cookies = match &spec.credential {
+            Some(credential) => credential_cookies(credential),
+            None if is_trusted_credential_url(&spec.url) => credential_cookies(&self.credential()),
+            None => IndexMap::new(),
+        };
         cookies.extend(spec.cookies);
 
         let mut request = Request::new(spec.method, spec.url);
@@ -814,6 +820,22 @@ impl Client {
         let request = self.prepare_http(spec).await?;
         self.inner.send(request).await
     }
+}
+
+/// Whether `url` is a trusted QQ Music / QQ HTTPS origin allowed to receive default
+/// credential cookies automatically.
+fn is_trusted_credential_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "y.qq.com" || host.ends_with(".y.qq.com")
 }
 
 #[cfg(test)]
@@ -1005,6 +1027,7 @@ mod tests {
     async fn credential_switching_and_cookies() {
         let mock = MockTransport::new();
         mock.route_url("example", |_| Ok(Response::json(&json!({"ok": 1}))));
+        mock.route_url("c6.y.qq.com", |_| Ok(Response::json(&json!({"ok": 1}))));
         mock.route_url("musicu", echo_ok);
         let client = client(&mock);
         client.set_credential(Credential::new(7, "W_X_key"));
@@ -1021,15 +1044,29 @@ mod tests {
             assert_eq!((cookies["uin"].as_str(), cookies["qm_keyst"].as_str()), ("7", "W_X_key"), "{platform:?}");
         }
 
+        // Untrusted origin must NOT receive stored credential cookies automatically.
         let value: Value =
             client.http(HttpSpec::new(Method::Get, "https://example.com/a").cookie("extra", "1")).send().await.unwrap();
+        assert_eq!(value, json!({"ok": 1}));
+        let request = mock.last_request().unwrap();
+        let cookies = request.cookies();
+        assert!(!cookies.contains_key("uin"));
+        assert!(!cookies.contains_key("qm_keyst"));
+        assert_eq!(cookies["extra"], "1");
+        assert!(request.header("user-agent").unwrap().starts_with("Mozilla"));
+
+        // Trusted QQ Music HTTPS origin receives stored credential cookies automatically.
+        let value: Value = client
+            .http(HttpSpec::new(Method::Get, "https://c6.y.qq.com/a").cookie("extra", "1"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(value, json!({"ok": 1}));
         let request = mock.last_request().unwrap();
         let cookies = request.cookies();
         assert_eq!(cookies["uin"], "7");
         assert_eq!(cookies["qm_keyst"], "W_X_key");
         assert_eq!(cookies["extra"], "1");
-        assert!(request.header("user-agent").unwrap().starts_with("Mozilla"));
     }
 
     #[tokio::test]

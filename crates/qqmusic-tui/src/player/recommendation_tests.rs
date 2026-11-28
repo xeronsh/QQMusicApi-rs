@@ -74,12 +74,12 @@ async fn background_engine_fetches_the_next_batch_without_a_tui_connection() {
     mock.push_response(reply(json!({"VecSongs": [{"Track": {"id": 1, "mid": "new"}}], "HasMore": false})));
     let mut queue = engine.queue_tx.subscribe();
     engine.on_track_end();
-    let (commands, rx) = mpsc::unbounded_channel();
+    let (commands, rx) = mpsc::channel(16);
     let task = tokio::spawn(engine.run(rx, loads));
     tokio::time::timeout(Duration::from_secs(2), queue.changed()).await.unwrap().unwrap();
     assert_eq!(queue.borrow().tracks.iter().map(|t| t.mid.as_str()).collect::<Vec<_>>(), ["old", "new"]);
     assert_eq!(mock.requests().first().unwrap().json_body().unwrap()["req_0"]["param"]["Page"], 3);
-    commands.send(Command::Shutdown).unwrap();
+    commands.send(Command::Shutdown).await.unwrap();
     task.await.unwrap();
 }
 

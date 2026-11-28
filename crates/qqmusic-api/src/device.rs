@@ -366,20 +366,76 @@ struct CacheData {
 }
 
 /// Write a file readable only by the owner (it contains identity data).
+///
+/// Creates a uniquely named temporary file with mode `0600` from the start,
+/// refuses to overwrite symlinks, fsyncs, and atomically renames into place.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && !parent.exists()
     {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write private data to a symlink",
+        ));
     }
-    std::fs::rename(&tmp, path)
+
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("device");
+    let pid = std::process::id();
+    let mut tmp = None;
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let nonce: u64 = rand::random();
+        let candidate = path.with_file_name(format!(".{file_name}.{pid}.{nonce:016x}.{attempt}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(opened) => {
+                tmp = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp, mut file) = match (tmp, file) {
+        (Some(t), Some(f)) => (t, f),
+        _ => return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to allocate temp file")),
+    };
+
+    let result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Persistent cache for QIMEI and the Android session.
@@ -439,9 +495,12 @@ impl DeviceCacheStore {
     /// Store QIMEI.
     pub async fn set_qimei(&self, qimei: &Qimei, saved_at: i64) {
         let mut guard = self.data.lock().await;
-        let data = guard.get_or_insert_with(|| self.load());
+        // Reload from disk before writing so concurrent processes (e.g. TUI and daemon)
+        // do not overwrite each other's cached session / qimei fields.
+        let mut data = if self.path.is_some() { self.load() } else { guard.take().unwrap_or_default() };
         data.qimei = Some(QimeiRecord { q16: qimei.q16.clone(), q36: qimei.q36.clone(), saved_at });
-        self.save(data);
+        self.save(&data);
+        *guard = Some(data);
     }
 
     /// Cached Android session.
@@ -454,9 +513,10 @@ impl DeviceCacheStore {
     /// Store the Android session.
     pub async fn set_session(&self, session: &SessionRecord) {
         let mut guard = self.data.lock().await;
-        let data = guard.get_or_insert_with(|| self.load());
+        let mut data = if self.path.is_some() { self.load() } else { guard.take().unwrap_or_default() };
         data.session = Some(session.clone());
-        self.save(data);
+        self.save(&data);
+        *guard = Some(data);
     }
 }
 

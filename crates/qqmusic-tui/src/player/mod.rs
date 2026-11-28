@@ -27,6 +27,9 @@ use crate::paths::Paths;
 use crate::protocol::{Activity, Command, ErrorKind, Event, PROTOCOL_VERSION, PlayMode, PlayerState, Status, Track};
 use crate::recommendation::Batch;
 
+/// 队列最大曲目数上限，防止单机或 IPC 指令无限扩充队列。
+pub const MAX_QUEUE_TRACKS: usize = 2000;
+
 /// 队列快照：曲目、条目 id 与版本号保持一致。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueueSnapshot {
@@ -48,16 +51,16 @@ impl QueueSnapshot {
 /// 播放引擎句柄（可克隆）。
 #[derive(Clone)]
 pub struct PlayerHandle {
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::Sender<Command>,
     state: watch::Receiver<PlayerState>,
     queue: watch::Receiver<Arc<QueueSnapshot>>,
     events: broadcast::Sender<Event>,
 }
 
 impl PlayerHandle {
-    /// 发送指令；引擎已退出时返回 `false`。
+    /// 发送指令；引擎已退出或命令通道已满时返回 `false`。
     pub fn send(&self, command: Command) -> bool {
-        self.commands.send(command).is_ok()
+        self.commands.try_send(command).is_ok()
     }
 
     /// 当前状态。
@@ -91,7 +94,7 @@ impl PlayerHandle {
 /// `paths` 用于持久化配置与重新读取凭证。
 pub fn spawn(client: Client, paths: Paths) -> Result<PlayerHandle, String> {
     let config = Config::load(&paths);
-    let (commands, command_rx) = mpsc::unbounded_channel();
+    let (commands, command_rx) = mpsc::channel(256);
     let (events, _) = broadcast::channel(64);
     let (state_tx, state) = watch::channel(PlayerState::default());
     let (queue_tx, queue) = watch::channel(Arc::new(QueueSnapshot::default()));
@@ -116,14 +119,19 @@ struct Output {
 }
 
 impl Output {
-    fn mixer(&mut self) -> Result<rodio::mixer::Mixer, String> {
-        if let Some(mixer) = &self.mixer {
-            return Ok(mixer.clone());
+    fn cached_mixer(&self) -> Option<rodio::mixer::Mixer> {
+        self.mixer.clone()
+    }
+
+    fn install(&mut self, mixer: rodio::mixer::Mixer, close: std::sync::mpsc::Sender<()>) {
+        if self.mixer.is_none() {
+            self.mixer = Some(mixer);
+            self.close = Some(close);
         }
-        let (mixer, close) = open_output()?;
-        self.mixer = Some(mixer.clone());
-        self.close = Some(close);
-        Ok(mixer)
+    }
+
+    fn is_open(&self) -> bool {
+        self.mixer.is_some()
     }
 
     fn close(&mut self) {
@@ -174,6 +182,8 @@ struct Prepared {
     sink: rodio::Player,
     /// 新曲目的下载句柄；暂停后重建音源时为 `None`。
     stream: Option<StreamHandle>,
+    /// 本次加载在后台线程中新打开的音频输出设备句柄。
+    opened_output: Option<(rodio::mixer::Mixer, std::sync::mpsc::Sender<()>)>,
     hint: String,
     duration: Option<Duration>,
     quality: Quality,
@@ -219,6 +229,8 @@ struct Engine {
     output: Output,
     /// 渐入任务的取消令牌：每次开始新的渐入或手动调音量时递增，旧任务随即停止。
     fade_token: Arc<AtomicU64>,
+    /// 正在进行的渐出任务与旧音源；快速切歌时立即取消并停止，避免多个解码管线重叠。
+    fade_out_task: Option<(AbortHandle, Arc<rodio::Player>)>,
     /// 连续空闲的 tick 数，用于关闭音频设备。
     idle_ticks: u32,
     /// 队列与条目 id 一一对应；`index` 为 `Some` 时一定是有效下标，空队列时一定为 `None`。
@@ -285,6 +297,7 @@ impl Engine {
             config,
             output,
             fade_token: Arc::default(),
+            fade_out_task: None,
             idle_ticks: 0,
             queue: Vec::new(),
             ids: Vec::new(),
@@ -318,15 +331,24 @@ impl Engine {
         }
     }
 
+    fn needs_tick(&self) -> bool {
+        matches!(self.status, Status::Playing | Status::Loading)
+            || self.loading
+            || self.output.is_open()
+            || self.radio.as_ref().is_some_and(|r| r.waiting)
+    }
+
     async fn run(
         mut self,
-        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut commands: mpsc::Receiver<Command>,
         mut internal: mpsc::UnboundedReceiver<Internal>,
     ) {
         self.publish();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = 0u64;
         loop {
+            let needs_tick = self.needs_tick();
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(Command::Shutdown) | None => break,
@@ -334,7 +356,7 @@ impl Engine {
                 },
                 Some(message) = internal.recv() => self.on_internal(message),
                 batch = radio::next_batch(&mut self.radio) => self.on_recommendation(batch),
-                _ = tick.tick() => {
+                _ = tick.tick(), if needs_tick => {
                     ticks += 1;
                     self.on_tick(ticks);
                 }
@@ -353,7 +375,10 @@ impl Engine {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Play { tracks, index, recommendation } => {
+            Command::Play { mut tracks, index, recommendation } => {
+                if tracks.len() > MAX_QUEUE_TRACKS {
+                    tracks.truncate(MAX_QUEUE_TRACKS);
+                }
                 // 非空列表配越界下标是非法指令：拒绝执行，队列保持不变。
                 if !tracks.is_empty() && index >= tracks.len() {
                     return self.error(ErrorKind::Other, "播放位置超出列表范围，队列未改变");
@@ -376,10 +401,15 @@ impl Engine {
                     self.play_index(index);
                 }
             }
-            Command::Append { tracks, tag } => {
+            Command::Append { mut tracks, tag } => {
                 if tracks.is_empty() {
                     return self.done(tag, Err("没有可添加的歌曲".into()));
                 }
+                let remaining = MAX_QUEUE_TRACKS.saturating_sub(self.queue.len());
+                if remaining == 0 {
+                    return self.done(tag, Err(format!("播放队列已达上限（{MAX_QUEUE_TRACKS} 首）")));
+                }
+                tracks.truncate(remaining);
                 let start = self.queue.len();
                 let ids = self.fresh_ids(tracks.len());
                 self.ids.extend(ids);
@@ -388,10 +418,15 @@ impl Engine {
                 self.done(tag, Ok(()));
                 self.after_insert(start);
             }
-            Command::PlayNext { tracks, tag } => {
+            Command::PlayNext { mut tracks, tag } => {
                 if tracks.is_empty() {
                     return self.done(tag, Err("没有可添加的歌曲".into()));
                 }
+                let remaining = MAX_QUEUE_TRACKS.saturating_sub(self.queue.len());
+                if remaining == 0 {
+                    return self.done(tag, Err(format!("播放队列已达上限（{MAX_QUEUE_TRACKS} 首）")));
+                }
+                tracks.truncate(remaining);
                 let at = self.index.map_or(0, |i| i + 1).min(self.queue.len());
                 let ids = self.fresh_ids(tracks.len());
                 // 后插入的排在前面：最后一次设置的最先播放。
@@ -637,17 +672,24 @@ impl Engine {
         tokio::spawn(ramp(sink.clone(), 0.0, target, duration, move || token.load(Ordering::Relaxed) == id));
     }
 
-    /// 渐出后释放音源（期间继续读取内存中已下载的数据）。
-    fn fade_out(&self, sink: Arc<rodio::Player>) {
+    /// 渐出后释放音源；若上一次渐出尚未结束则立刻终止，避免快速切歌时多个解码器重叠。
+    fn fade_out(&mut self, sink: Arc<rodio::Player>) {
+        if let Some((prev_task, prev_sink)) = self.fade_out_task.take() {
+            prev_task.abort();
+            prev_sink.stop();
+        }
         let duration = self.fade_duration();
         if duration.is_zero() || sink.is_paused() {
+            sink.stop();
             return;
         }
         let from = sink.volume();
-        tokio::spawn(async move {
-            ramp(sink.clone(), from, 0.0, duration, || true).await;
-            sink.stop();
+        let faded = sink.clone();
+        let task = tokio::spawn(async move {
+            ramp(faded.clone(), from, 0.0, duration, || true).await;
+            faded.stop();
         });
+        self.fade_out_task = Some((task.abort_handle(), sink));
     }
 
     /// 丢弃当前曲目，正在输出的音源渐出。
@@ -702,10 +744,11 @@ impl Engine {
                 let (ahead, done) = stream.ahead();
                 // 按平均码率换算出 2 秒 / 6 秒的数据量作为缓冲阈值。
                 let rate = match (stream.content_length(), self.duration_ms) {
-                    (Some(len), ms) if ms > 0 => len * 1000 / ms,
+                    (Some(len), ms) if ms > 0 => len.saturating_mul(1000) / ms,
                     _ => 128 * 1024,
                 };
-                let (low, high) = ((rate * 2).max(64 * 1024), (rate * 6).max(256 * 1024));
+                let (low, high) =
+                    (rate.saturating_mul(2).max(64 * 1024), rate.saturating_mul(6).max(256 * 1024));
                 match self.status {
                     Status::Playing if sink.empty() => Action::End,
                     Status::Playing if !done && ahead < low => Action::StartBuffering,
@@ -768,7 +811,7 @@ impl Engine {
     fn start(&mut self, index: usize, at: Duration, paused: bool) {
         let Some(track) = self.queue.get(index).cloned() else { return };
         if let Some(radio) = &mut self.radio {
-            radio.played.insert(track.mid.clone());
+            radio.mark_played(track.mid.clone());
             radio.waiting = false;
             if self.status == Status::Stopped {
                 radio.failures = 0;
@@ -784,16 +827,10 @@ impl Engine {
         self.load_at = at;
         self.last_pos = at;
         self.retried = false;
-        self.duration_ms = track.duration * 1000;
+        self.duration_ms = track.duration.saturating_mul(1000);
         self.publish();
 
-        let mixer = match self.output.mixer() {
-            Ok(mixer) => mixer,
-            Err(message) => {
-                self.error(ErrorKind::Local, message);
-                return self.stop();
-            }
-        };
+        let mixer = self.output.cached_mixer();
         let generation = self.generation;
         let client = self.client.clone();
         let quality = self.config.quality;
@@ -817,6 +854,9 @@ impl Engine {
             Ok(prepared) => prepared,
             Err(error) => return self.on_load_failed(error),
         };
+        if let Some((mixer, close)) = prepared.opened_output {
+            self.output.install(mixer, close);
+        }
         self.fail_streak = 0;
         if let Some(duration) = prepared.duration {
             self.duration_ms = duration.as_millis() as u64;
@@ -832,13 +872,15 @@ impl Engine {
             });
         }
         let Some(current) = &mut self.current else { return };
-        // 加载期间被暂停：不保留音源，恢复时再重建；期间的跳转目标记为暂停位置。
+        // 加载期间被暂停：不保留音源，恢复时再重建；期间的跳转目标记为暂停位置，并暂停后台拉流。
         if self.status == Status::Paused {
+            current.stream.set_paused(true);
             if let Some(position) = self.target.take() {
                 current.paused_at = position;
             }
             return self.publish();
         }
+        current.stream.set_paused(false);
         let sink = Arc::new(prepared.sink);
         current.sink = Some(sink.clone());
         current.buffering = false;
@@ -997,9 +1039,10 @@ impl Engine {
         if !matches!(self.status, Status::Playing | Status::Loading) {
             return;
         }
-        // 丢弃音源（停止解码与混音），只保留内存中的下载数据与位置。
+        // 丢弃音源（停止解码与混音），保留已下载数据与位置，同时对后台拉流施加暂停反压。
         let pending = self.target.or(self.seeking.map(|(_, position)| position));
         let released = self.current.as_mut().and_then(|current| {
+            current.stream.set_paused(true);
             current.buffering = false;
             let sink = current.sink.take()?;
             current.paused_at = pending.unwrap_or_else(|| sink.get_pos());
@@ -1029,6 +1072,9 @@ impl Engine {
             radio.failures = 0;
             radio.retry_at = tokio::time::Instant::now();
             return self.advance(false);
+        }
+        if let Some(current) = &self.current {
+            current.stream.set_paused(false);
         }
         match &self.current {
             Some(Current { sink: Some(sink), .. }) => {
@@ -1061,13 +1107,7 @@ impl Engine {
 
     /// 暂停后恢复：从内存缓冲重建解码器并跳回暂停位置。
     fn rebuild(&mut self) {
-        let mixer = match self.output.mixer() {
-            Ok(mixer) => mixer,
-            Err(message) => {
-                self.error(ErrorKind::Local, message);
-                return self.stop();
-            }
-        };
+        let mixer = self.output.cached_mixer();
         let Some(current) = &self.current else { return };
         let reader = current.stream.reader();
         let len = current.stream.content_length();
@@ -1080,8 +1120,15 @@ impl Engine {
         self.load_at = position;
         let task = tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
+                let (mixer, opened_output) = match mixer {
+                    Some(mixer) => (mixer, None),
+                    None => {
+                        let (mixer, close) = open_output().map_err(|m| LoadError::new(ErrorKind::Local, m))?;
+                        (mixer.clone(), Some((mixer, close)))
+                    }
+                };
                 let (sink, duration) = build_sink(&mixer, reader, len, &hint, position)?;
-                Ok(Prepared { sink, stream: None, hint, duration, quality, position })
+                Ok(Prepared { sink, stream: None, opened_output, hint, duration, quality, position })
             })
             .await
             .map_err(|e| LoadError::new(ErrorKind::Local, e.to_string()))
@@ -1231,6 +1278,11 @@ impl Engine {
             return;
         }
         radio.failures = 0;
+        let remaining = MAX_QUEUE_TRACKS.saturating_sub(self.queue.len());
+        let tracks: Vec<_> = tracks.into_iter().take(remaining).collect();
+        if tracks.is_empty() {
+            return;
+        }
         let ids = self.fresh_ids(tracks.len());
         self.ids.extend(ids);
         self.queue.extend(tracks);
@@ -1311,7 +1363,7 @@ fn classify(error: &qqmusic_api::Error) -> ErrorKind {
 
 async fn load(
     client: Client,
-    mixer: rodio::mixer::Mixer,
+    mixer: Option<rodio::mixer::Mixer>,
     cdn: &cdn::CdnSelector,
     track: Track,
     quality: Quality,
@@ -1331,10 +1383,20 @@ async fn load(
         stream::open(cdn.transport(), &full_url).await.map_err(|e| LoadError::new(ErrorKind::Network, e))?;
     let hint = url.file_type.extension.trim_start_matches('.').to_string();
     let build_hint = hint.clone();
-    let (sink, duration) = tokio::task::spawn_blocking(move || build_sink(&mixer, reader, len, &build_hint, at))
-        .await
-        .map_err(|e| LoadError::new(ErrorKind::Local, e.to_string()))??;
-    Ok(Prepared { sink, stream: Some(stream), hint, duration, quality: url.quality, position: at })
+    let (sink, duration, opened_output) = tokio::task::spawn_blocking(move || {
+        let (mixer, opened_output) = match mixer {
+            Some(mixer) => (mixer, None),
+            None => {
+                let (mixer, close) = open_output().map_err(|m| LoadError::new(ErrorKind::Local, m))?;
+                (mixer.clone(), Some((mixer, close)))
+            }
+        };
+        let (sink, duration) = build_sink(&mixer, reader, len, &build_hint, at)?;
+        Ok::<_, LoadError>((sink, duration, opened_output))
+    })
+    .await
+    .map_err(|e| LoadError::new(ErrorKind::Local, e.to_string()))??;
+    Ok(Prepared { sink, stream: Some(stream), opened_output, hint, duration, quality: url.quality, position: at })
 }
 
 /// 创建解码器并接入混音器，跳到 `at`（保持暂停，由调用方决定何时播放）。

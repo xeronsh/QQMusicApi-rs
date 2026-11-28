@@ -10,6 +10,8 @@ use crate::protocol::{PlayMode, RecommendationSource, Track};
 use crate::recommendation::Batch;
 
 pub(super) const MAX_FAILURES: u32 = 3;
+/// 推荐去重集合上限，防止长时间连续电台播放导致内存无限增长。
+const MAX_RADIO_MEMORY: usize = 4000;
 
 pub(super) struct Radio {
     pub source: RecommendationSource,
@@ -37,7 +39,17 @@ impl Radio {
     }
 
     pub fn remember(&mut self, tracks: &[Track]) {
+        if self.seen.len() >= MAX_RADIO_MEMORY {
+            self.seen.clear();
+        }
         self.seen.extend(tracks.iter().map(|t| t.mid.clone()));
+    }
+
+    pub fn mark_played(&mut self, mid: String) {
+        if self.played.len() >= MAX_RADIO_MEMORY {
+            self.played.clear();
+        }
+        self.played.insert(mid);
     }
 
     pub fn cancel(&mut self) {

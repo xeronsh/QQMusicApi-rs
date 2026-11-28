@@ -7,6 +7,8 @@ use flate2::read::ZlibDecoder;
 use super::tripledes::{Mode, TripleKeySchedule, tripledes_crypt, tripledes_key_setup};
 
 const QRC_3DES_KEY: &[u8; 24] = b"!@#)(*$%123ZXC!@!@#)(NHL";
+/// Hard cap on decompressed QRC lyric bytes to prevent zlib bomb OOM.
+const MAX_QRC_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Errors raised while decrypting QRC data.
 #[derive(Debug, thiserror::Error)]
@@ -41,9 +43,15 @@ pub fn qrc_decrypt_bytes(encrypted: &[u8]) -> Result<String, QrcError> {
         block[..chunk.len()].copy_from_slice(chunk);
         data.extend_from_slice(&tripledes_crypt(&block, &key));
     }
-    let mut decoder = ZlibDecoder::new(data.as_slice());
+    let decoder = ZlibDecoder::new(data.as_slice());
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
+    decoder.take((MAX_QRC_OUTPUT_BYTES as u64) + 1).read_to_end(&mut out)?;
+    if out.len() > MAX_QRC_OUTPUT_BYTES {
+        return Err(QrcError::Decompress(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decompressed lyric exceeds {MAX_QRC_OUTPUT_BYTES} bytes"),
+        )));
+    }
     Ok(String::from_utf8(out)?)
 }
 

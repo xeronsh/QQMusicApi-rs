@@ -64,14 +64,25 @@ fn run(player: PlayerHandle) -> Result<(), String> {
     let mut state_rx = player.watch_state();
     let mut shown: Option<(Option<usize>, String)> = None;
     let mut last: Option<(Status, u64, std::time::Instant)> = None;
+    #[cfg(target_os = "linux")]
+    let mut last_volume: Option<u8> = None;
     loop {
         #[cfg(windows)]
-        windows::pump_messages();
-        std::thread::sleep(Duration::from_millis(200));
-        match state_rx.has_changed() {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(_) => return Ok(()),
+        {
+            windows::pump_messages();
+            std::thread::sleep(Duration::from_millis(200));
+            match state_rx.has_changed() {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return Ok(()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // 非 Windows 平台事件驱动阻塞等待状态变化，空闲时零轮询唤醒。
+            if futures::executor::block_on(state_rx.changed()).is_err() {
+                return Ok(());
+            }
         }
         let state = state_rx.borrow_and_update().clone();
 
@@ -109,8 +120,14 @@ fn run(player: PlayerHandle) -> Result<(), String> {
             };
             on_main(|| {
                 let _ = controls.set_playback(playback);
-                #[cfg(target_os = "linux")]
-                let _ = controls.set_volume(f64::from(state.volume) / 100.0);
+            });
+        }
+        #[cfg(target_os = "linux")]
+        if last_volume != Some(state.volume) {
+            last_volume = Some(state.volume);
+            let vol = f64::from(state.volume) / 100.0;
+            on_main(|| {
+                let _ = controls.set_volume(vol);
             });
         }
     }

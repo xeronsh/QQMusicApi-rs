@@ -10,12 +10,16 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::Stream;
 use interprocess::local_socket::tokio::prelude::*;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::ipc::{self, IpcClient, MessageWriter};
 use crate::paths::Paths;
-use crate::player::{self, PlayerHandle};
+use crate::player::{self, MAX_QUEUE_TRACKS, PlayerHandle};
 use crate::protocol::{Command, Event};
+
+/// 同时服务的 IPC 客户端上限，防止恶意连接耗尽任务与内存。
+const MAX_IPC_CONNECTIONS: usize = 32;
 
 /// 阻塞运行守护进程，直到收到 [`Command::Shutdown`] 或终止信号。
 ///
@@ -48,6 +52,11 @@ pub fn run(paths: Paths) -> io::Result<()> {
 
 /// 在当前运行时中提供服务（不处理 macOS 主线程 run loop）。
 pub async fn serve(paths: Paths) -> io::Result<()> {
+    // 独占文件锁消除多实例并发启动时的先连后覆盖竞态；锁持有到进程退出。
+    let Some(_lock) = ipc::try_acquire_daemon_lock(&paths)? else {
+        eprintln!("已有播放守护进程在运行");
+        return Ok(());
+    };
     if IpcClient::connect(&paths).await.is_ok() {
         eprintln!("已有播放守护进程在运行");
         return Ok(());
@@ -59,13 +68,22 @@ pub async fn serve(paths: Paths) -> io::Result<()> {
     crate::media::spawn(player.clone());
     eprintln!("播放守护进程已启动: {}", paths.socket());
 
+    let permits = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
     let signals = shutdown_signal(player.clone());
     tokio::pin!(signals);
     loop {
         tokio::select! {
             conn = listener.accept() => match conn {
                 Ok(conn) => {
-                    tokio::spawn(handle_connection(conn, player.clone()));
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        eprintln!("IPC 连接数已达上限（{MAX_IPC_CONNECTIONS}），拒绝新连接");
+                        continue;
+                    };
+                    let player = player.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_connection(conn, player).await;
+                    });
                 }
                 Err(e) => eprintln!("接受连接失败: {e}"),
             },
@@ -86,10 +104,19 @@ async fn handle_connection(conn: Stream, player: PlayerHandle) {
     // 客户端用 Hello 声明的协议版本；没声明过的按旧客户端对待。
     let protocol = Arc::new(AtomicU32::new(0));
     let push = tokio::spawn(push_events(writer, events, player.clone(), protocol.clone()));
-    while let Ok(Some(command)) = reader.recv::<Command>().await {
+    while let Ok(Some(mut command)) = reader.recv::<Command>().await {
         if let Command::Hello { protocol: version } = command {
             protocol.store(version, Ordering::Relaxed);
             continue;
+        }
+        // 限制单次指令携带的曲目数，避免恶意客户端塞入超大队列。
+        match &mut command {
+            Command::Play { tracks, .. } | Command::Append { tracks, .. } | Command::PlayNext { tracks, .. }
+                if tracks.len() > MAX_QUEUE_TRACKS =>
+            {
+                tracks.truncate(MAX_QUEUE_TRACKS);
+            }
+            _ => {}
         }
         if !player.send(command) {
             break;

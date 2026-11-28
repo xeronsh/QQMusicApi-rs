@@ -40,7 +40,12 @@ pub struct TransportConfig {
     pub local_address: Option<IpAddr>,
     /// Maximum redirects for requests that follow redirects.
     pub max_redirects: usize,
+    /// Maximum response body size in bytes for buffered (`send`) requests.
+    pub max_response_bytes: usize,
 }
+
+/// Default buffered response body cap (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 impl Default for TransportConfig {
     fn default() -> Self {
@@ -56,6 +61,7 @@ impl Default for TransportConfig {
             resolve: Vec::new(),
             local_address: None,
             max_redirects: 10,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 }
@@ -67,6 +73,7 @@ pub struct ReqwestTransport {
     no_follow: reqwest::Client,
     connect_retries: u32,
     retry_backoff: Duration,
+    max_response_bytes: usize,
 }
 
 fn build_client(config: &TransportConfig, follow: bool) -> Result<reqwest::Client, Error> {
@@ -78,12 +85,25 @@ fn build_client(config: &TransportConfig, follow: bool) -> Result<reqwest::Clien
             .map_err(|e| Error::invalid_argument(format!("invalid header value: {e}")))?;
         headers.append(name, value);
     }
+    let max_redirects = config.max_redirects;
     let mut builder = reqwest::Client::builder()
         .timeout(config.timeout)
         .connect_timeout(config.connect_timeout)
         .default_headers(headers)
-        .redirect(if follow {
-            reqwest::redirect::Policy::limited(config.max_redirects)
+        .redirect(if follow && max_redirects > 0 {
+            reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= max_redirects {
+                    return attempt.error("too many redirects");
+                }
+                let scheme = attempt.url().scheme();
+                if scheme != "https" && scheme != "http" {
+                    return attempt.error("disallowed redirect scheme");
+                }
+                if attempt.previous().iter().any(|prev| prev.scheme() == "https") && scheme != "https" {
+                    return attempt.error("refusing HTTPS to HTTP redirect downgrade");
+                }
+                attempt.follow()
+            })
         } else {
             reqwest::redirect::Policy::none()
         })
@@ -109,8 +129,32 @@ fn build_client(config: &TransportConfig, follow: bool) -> Result<reqwest::Clien
     builder.build().map_err(|e| Error::invalid_argument(format!("failed to build HTTP client: {e}")))
 }
 
+/// Strip query parameters from any HTTP(S) URLs in an error string so signed tokens never leak.
+fn sanitize_error_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = match (rest.find("http://"), rest.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
+        let (before, url) = rest.split_at(start);
+        out.push_str(before);
+        let end = url.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ']')).unwrap_or(url.len());
+        match url[..end].split_once('?') {
+            Some((base, _)) => {
+                out.push_str(base);
+                out.push_str("?...");
+            }
+            None => out.push_str(&url[..end]),
+        }
+        rest = &url[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn map_error(err: reqwest::Error) -> TransportError {
-    let message = err.to_string();
+    let message = sanitize_error_text(&err.to_string());
     let mapped = if err.is_timeout() {
         TransportError::timeout(message)
     } else if err.is_connect() {
@@ -143,6 +187,7 @@ impl ReqwestTransport {
             no_follow: build_client(config, false)?,
             connect_retries: config.connect_retries,
             retry_backoff: config.retry_backoff,
+            max_response_bytes: config.max_response_bytes,
         })
     }
 
@@ -150,7 +195,13 @@ impl ReqwestTransport {
     ///
     /// `no_follow` must be configured with `redirect::Policy::none()`.
     pub fn from_clients(follow: reqwest::Client, no_follow: reqwest::Client) -> Self {
-        Self { follow, no_follow, connect_retries: 0, retry_backoff: Duration::ZERO }
+        Self {
+            follow,
+            no_follow,
+            connect_retries: 0,
+            retry_backoff: Duration::ZERO,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
     }
 
     fn build(&self, request: &Request) -> reqwest::RequestBuilder {
@@ -178,7 +229,8 @@ impl ReqwestTransport {
                 Ok(response) => return Ok(response),
                 Err(err) if err.is_connect() && attempt < self.connect_retries => {
                     let delay = self.retry_backoff * 2u32.saturating_pow(attempt);
-                    tracing::debug!(attempt, error = %err, "connect failed, retrying");
+                    let sanitized = sanitize_error_text(&err.to_string());
+                    tracing::debug!(attempt, error = %sanitized, "connect failed, retrying");
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
@@ -191,11 +243,28 @@ impl ReqwestTransport {
 #[async_trait]
 impl Transport for ReqwestTransport {
     async fn send(&self, request: Request) -> Result<Response, TransportError> {
-        let response = self.execute(&request).await?;
+        let mut response = self.execute(&request).await?;
         let status = response.status().as_u16();
         let url = response.url().to_string();
         let headers = collect_headers(response.headers());
-        let body = response.bytes().await.map_err(map_error)?.to_vec();
+        if let Some(len) = response.content_length()
+            && len > self.max_response_bytes as u64
+        {
+            return Err(TransportError::new(format!(
+                "response body length {len} exceeds limit {} bytes",
+                self.max_response_bytes
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(map_error)? {
+            if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                return Err(TransportError::new(format!(
+                    "response body exceeds limit {} bytes",
+                    self.max_response_bytes
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(Response { status, url, headers, body })
     }
 

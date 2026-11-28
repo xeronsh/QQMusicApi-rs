@@ -324,6 +324,8 @@ pub struct App {
     pub scroll_max: Cell<usize>,
     pub lyric: LyricState,
     lyric_mid: String,
+    lyric_cache: VecDeque<(String, Vec<LyricLine>)>,
+    lyric_task: Option<JoinHandle<()>>,
     /// 歌词视图里手动选中的行；`None` 表示跟随播放位置。
     pub lyric_sel: Option<usize>,
     pub show_trans: bool,
@@ -378,6 +380,8 @@ impl App {
             scroll_max: Cell::new(0),
             lyric: LyricState::Idle,
             lyric_mid: String::new(),
+            lyric_cache: VecDeque::new(),
+            lyric_task: None,
             lyric_sel: None,
             show_trans: true,
             liked: HashSet::new(),
@@ -813,8 +817,29 @@ impl App {
                 Ok(qrcode) => qrcode,
                 Err(e) => return send(LoginMsg::Failed(format!("获取二维码失败: {e}"))),
             };
-            let path = qrcode.save(&dir).ok().flatten().map(|p| p.display().to_string());
             let lines = qr::modules(&qrcode.data).map(|grid| qr::render(&grid)).unwrap_or_default();
+            // 默认只在终端渲染二维码，避免把登录二维码图片落盘；仅终端渲染失败时才以私有权限写文件。
+            let path = if lines.is_empty() {
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                    qrcode.save(&dir).ok().flatten().map(|p| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                        }
+                        p.display().to_string()
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             send(LoginMsg::Qr { lines, path });
             let mut events = match session.events().await {
                 Ok(events) => events,
@@ -898,6 +923,9 @@ impl App {
             Msg::Page { id, generation, result } => self.on_page(id, generation, result),
             Msg::More { id, generation, feed, result } => self.on_more(id, generation, feed, result),
             Msg::Lyric { mid, result } => {
+                if let Ok(lines) = &result {
+                    self.cache_lyric(&mid, lines.clone());
+                }
                 if mid == self.lyric_mid {
                     self.lyric = match result {
                         Ok(lines) if lines.is_empty() => LyricState::Empty,
@@ -1085,18 +1113,49 @@ impl App {
         }
     }
 
-    /// 加载当前曲目的歌词（切歌时自动调用，失败后可手动重试）。
+    /// 界面当前是否需要定时刷新（播放中进度/歌词、加载中或有自动消失的提示）。
+    pub fn needs_tick(&self) -> bool {
+        matches!(self.state.status, Status::Playing | Status::Loading)
+            || self.toast.is_some()
+            || matches!(self.mode, Mode::Login(_))
+    }
+
+    fn cache_lyric(&mut self, mid: &str, lines: Vec<LyricLine>) {
+        const LYRIC_CACHE_CAP: usize = 64;
+        if mid.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.lyric_cache.iter().position(|(k, _)| k == mid) {
+            self.lyric_cache.remove(pos);
+        }
+        self.lyric_cache.push_front((mid.to_string(), lines));
+        while self.lyric_cache.len() > LYRIC_CACHE_CAP {
+            self.lyric_cache.pop_back();
+        }
+    }
+
+    /// 加载当前曲目的歌词（切歌时自动调用，命中本地 LRU 缓存直接返回，失败后可手动重试）。
     fn fetch_lyric(&mut self) {
         self.lyric_sel = None;
+        if let Some(task) = self.lyric_task.take() {
+            task.abort();
+        }
         let mid = self.lyric_mid.clone();
         if mid.is_empty() {
             self.lyric = LyricState::Idle;
             return;
         }
+        if let Some(pos) = self.lyric_cache.iter().position(|(k, _)| k == &mid)
+            && let Some((key, lines)) = self.lyric_cache.remove(pos)
+        {
+            self.lyric = if lines.is_empty() { LyricState::Empty } else { LyricState::Ready(lines.clone()) };
+            self.lyric_cache.push_front((key, lines));
+            return;
+        }
         self.lyric = LyricState::Loading;
         let client = self.client.clone();
         let tx = self.tx.clone();
-        tokio::spawn(async move {
+        self.lyric_task = Some(tokio::spawn(async move {
             let options = LyricOptions { trans: true, ..Default::default() };
             let result = client
                 .lyric()
@@ -1105,7 +1164,7 @@ impl App {
                 .map(|resp| lyric::parse(&resp.lyric, &resp.trans))
                 .map_err(Failure::from);
             let _ = tx.send(Msg::Lyric { mid, result });
-        });
+        }));
     }
 
     pub fn lyrics(&self) -> &[LyricLine] {

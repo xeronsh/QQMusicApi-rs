@@ -73,22 +73,71 @@ pub fn read_credential(paths: &Paths) -> std::io::Result<Option<Credential>> {
     Ok(Some(credential).filter(Credential::is_valid))
 }
 
-/// 保存登录凭证（Unix 下权限 0600）。先写临时文件再改名，失败时不破坏原有凭证。
-pub fn save_credential(paths: &Paths, credential: &Credential) -> std::io::Result<()> {
-    let path = paths.credential();
-    let tmp = path.with_extension("json.tmp");
-    let write = || {
-        std::fs::write(&tmp, credential.to_json_string())?;
+/// 以 0600 权限原子写入私有文件：独占创建随机临时文件 → 写入并 fsync → 拒绝符号链接 → rename。
+pub(crate) fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        std::fs::rename(&tmp, &path)
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "拒绝写入符号链接目标"));
+    }
+
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
+    let pid = std::process::id();
+    let mut opened = None;
+    for attempt in 0..16u32 {
+        let nonce = fastrand::u64(..);
+        let tmp = path.with_file_name(format!(".{name}.{pid}.{nonce:016x}.{attempt}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                opened = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) =
+        opened.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "无法创建临时文件"))?;
+
+    let write = || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
     };
     write().inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// 保存登录凭证（Unix 下创建即 0600 权限）。先写唯一临时文件再原子改名，失败时不破坏原有凭证。
+pub fn save_credential(paths: &Paths, credential: &Credential) -> std::io::Result<()> {
+    write_private_atomic(&paths.credential(), credential.to_json_string().as_bytes())
 }
 
 /// 删除已保存的登录凭证。
@@ -103,7 +152,10 @@ pub fn remove_credential(paths: &Paths) -> std::io::Result<()> {
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("http://").or_else(|| rest.find("https://")) {
+    while let Some(start) = match (rest.find("http://"), rest.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
         let (before, url) = rest.split_at(start);
         out.push_str(before);
         let end =
@@ -130,6 +182,7 @@ mod tests {
         let text = "下载失败: error sending request for url (https://cdn.example/a/b.flac?vkey=SECRET&uin=1) 超时";
         assert_eq!(redact(text), "下载失败: error sending request for url (https://cdn.example/a/b.flac?…) 超时");
         assert_eq!(redact("http://a/b?x=1 和 https://c/d"), "http://a/b?… 和 https://c/d");
+        assert_eq!(redact("https://a/b?vkey=SECRET 和 http://c/d?k=2"), "https://a/b?… 和 http://c/d?…");
         assert_eq!(redact("没有链接？没有"), "没有链接？没有");
     }
 

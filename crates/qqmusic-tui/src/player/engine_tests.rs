@@ -35,6 +35,7 @@ fn prepared(engine: &Engine, position: Duration, new_stream: bool) -> Prepared {
     Prepared {
         sink: rodio::Player::connect_new(&mixer),
         stream: new_stream.then(|| StreamHandle::ready(vec![0; 1024], None)),
+        opened_output: None,
         hint: "mp3".into(),
         duration: Some(Duration::from_secs(180)),
         quality: Quality::High,
