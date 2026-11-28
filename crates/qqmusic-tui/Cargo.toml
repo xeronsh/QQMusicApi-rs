@@ -74,4 +74,4 @@ all = { level = "warn", priority = -1 }
 [[bin]]
 name = "qqm"
 path = "src/main.rs"
-required-features = ["tui", "media-controls"]
+required-features = ["media-controls"]

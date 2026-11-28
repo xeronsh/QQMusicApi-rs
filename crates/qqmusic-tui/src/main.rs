@@ -1,31 +1,46 @@
-//! `qqm` 命令行入口。
+//! `qqm` 命令行入口（无头音频守护进程 + JSON 音乐控制 CLI，供 `niri-island` 灵动岛原生调用）。
 
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::process::ExitCode;
+use std::time::Duration;
 
+use futures::StreamExt as _;
+use qqmusic_api::models::login::{QrCodeLoginEvent, QrLoginType};
+use qqmusic_api::modules::search::{SearchOptions, SearchType};
+use qqmusic_api::modules::songlist::LIKE_DIRID;
 use qqmusic_tui::daemon;
-use qqmusic_tui::ipc::IpcClient;
+use qqmusic_tui::ipc::{self, IpcClient};
 use qqmusic_tui::paths::Paths;
-use qqmusic_tui::protocol::{Command, Event, quality_label};
-use qqmusic_tui::tui::{self, Launcher};
+use qqmusic_tui::protocol::{Command, Event, Track, quality_label};
+use serde::{Deserialize, Serialize};
 
 const USAGE: &str = "\
 用法:
-  qqm                    打开终端界面（自动启动后台播放进程）
-  qqm daemon             前台运行播放进程
-  qqm ctl <指令>         控制正在运行的播放进程:
-                         toggle | play | pause | next | prev | stop |
-                         status [--json] | volume <0-100> | quit
-
-环境变量:
-  QQM_HOME               数据目录（默认为 $XDG_DATA_HOME/qqm；未设置时 socket 在 $XDG_RUNTIME_DIR/qqm）";
+  qqm daemon                         前台运行后台播放守护进程
+  qqm ctl <指令>                     控制播放与 QQ 音乐 API:
+    toggle | play | pause | next | prev | stop | quit
+    status [--json] | volume <0-100>
+    search <关键词>                  搜索单曲并输出 JSON 数组
+    liked                            拉取「我喜欢的音乐」JSON 数组
+    like <song_id> <song_type>       收藏歌曲到「我喜欢」
+    unlike <song_id> <song_type>     从「我喜欢」移除歌曲
+    play-json                        从 stdin 读取 {\"tracks\":[...],\"index\":0} 并立即播放
+    account                          查询登录状态与已收藏 song_id 集合（JSON）
+    login-qr <qq|wx>                 生成扫码二维码并按行输出登录事件 JSON
+    logout                           退出登录并删除本地凭证";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = Paths::new().and_then(|paths| match args.first().map(String::as_str) {
-        None | Some("tui") => runtime()?.block_on(tui::run(paths, Launcher::current_exe()?)),
         Some("daemon") => daemon::run(paths),
         Some("ctl") => runtime()?.block_on(ctl(paths, &args[1..])),
+        #[cfg(feature = "tui")]
+        None | Some("tui") => runtime()?.block_on(qqmusic_tui::tui::run(paths, qqmusic_tui::tui::Launcher::current_exe()?)),
+        #[cfg(not(feature = "tui"))]
+        None => {
+            println!("{USAGE}");
+            Ok(())
+        }
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             Ok(())
@@ -45,9 +60,210 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
 }
 
+#[derive(Deserialize)]
+struct PlayJsonPayload {
+    tracks: Vec<Track>,
+    #[serde(default)]
+    index: usize,
+}
+
+#[derive(Serialize)]
+struct AccountSummary {
+    logged_in: bool,
+    musicid: i64,
+    liked_ids: Vec<i64>,
+}
+
+fn emit_json_line(val: &serde_json::Value) {
+    if let Ok(s) = serde_json::to_string(val) {
+        println!("{s}");
+        let _ = io::stdout().flush();
+    }
+}
+
 async fn ctl(paths: Paths, args: &[String]) -> io::Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("status");
     let extra = args.get(1).map(String::as_str);
+
+    match action {
+        "search" => {
+            let keyword = args[1..].join(" ");
+            let keyword = keyword.trim();
+            if keyword.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "用法: qqm ctl search <关键词>"));
+            }
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let opts = SearchOptions {
+                search_type: SearchType::Song,
+                num: 20,
+                highlight: false,
+                ..Default::default()
+            };
+            let mut pager = client.search().search_by_type_with(keyword, opts).pager(None);
+            let mut tracks = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(page) = pager.next_page().await {
+                let page = page.map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+                for item in &page.song {
+                    if !item.song.mid.is_empty() && seen.insert(item.song.mid.clone()) {
+                        tracks.push(Track::from(&item.song));
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&tracks).map_err(io::Error::other)?);
+            return Ok(());
+        }
+        "liked" => {
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let cred = client.credential();
+            if !cred.is_valid() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "尚未登录 QQ 音乐"));
+            }
+            let mut pager = client.user().get_fav_song(&cred.encrypt_uin, 1, 60, None).pager(None);
+            let mut tracks = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(page) = pager.next_page().await {
+                let page = page.map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+                for song in &page.songs {
+                    if !song.mid.is_empty() && seen.insert(song.mid.clone()) {
+                        tracks.push(Track::from(song));
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&tracks).map_err(io::Error::other)?);
+            return Ok(());
+        }
+        "like" | "unlike" => {
+            let id: i64 = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("用法: qqm ctl {action} <song_id> <song_type>")))?;
+            let song_type: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            if !client.credential().is_valid() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "尚未登录 QQ 音乐"));
+            }
+            let sl = client.songlist();
+            let outcome = if action == "like" {
+                sl.add_songs_outcome(LIKE_DIRID, &[(id, song_type)], 0, None).await
+            } else {
+                sl.del_songs_outcome(LIKE_DIRID, &[(id, song_type)], 0, None).await
+            }
+            .map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+            let ok = outcome.is_confirmed();
+            println!("{}", serde_json::json!({ "ok": ok, "liked": action == "like" }));
+            return Ok(());
+        }
+        "play-json" => {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            let payload: PlayJsonPayload = serde_json::from_str(&buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("无效 JSON: {e}")))?;
+            if payload.tracks.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "tracks 不能为空"));
+            }
+            let exe = std::env::current_exe()?;
+            let mut client = ipc::connect_or_spawn(&paths, &exe, &["daemon"]).await?;
+            let index = payload.index.min(payload.tracks.len().saturating_sub(1));
+            client
+                .send(&Command::Play { tracks: payload.tracks, index, recommendation: None })
+                .await?;
+            println!("{}", serde_json::json!({ "ok": true }));
+            return Ok(());
+        }
+        "account" => {
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let cred = client.credential();
+            let logged_in = cred.is_valid();
+            let mut liked_ids = Vec::new();
+            if logged_in {
+                let mut pager = client.user().get_fav_song(&cred.encrypt_uin, 1, 100, None).pager(None);
+                if let Some(Ok(page)) = pager.next_page().await {
+                    liked_ids = page.songs.iter().map(|s| s.id).collect();
+                }
+            }
+            let summary = AccountSummary { logged_in, musicid: if logged_in { cred.musicid } else { 0 }, liked_ids };
+            println!("{}", serde_json::to_string(&summary).map_err(io::Error::other)?);
+            return Ok(());
+        }
+        "login-qr" => {
+            let kind = match extra.unwrap_or("qq") {
+                "wx" | "wechat" => QrLoginType::Wx,
+                _ => QrLoginType::Qq,
+            };
+            let client = qqmusic_tui::build_client(&paths).map_err(io::Error::other)?;
+            let mut session = client.login().qrcode_session(kind).timeout(Duration::from_secs(180));
+            let qrcode = session
+                .get_qrcode()
+                .await
+                .map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+            let qr_path = paths.runtime_dir().join("login-qr.png");
+            std::fs::write(&qr_path, &qrcode.data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&qr_path, std::fs::Permissions::from_mode(0o600));
+            }
+            emit_json_line(&serde_json::json!({ "event": "qr", "path": qr_path.display().to_string() }));
+            let mut events = session
+                .events()
+                .await
+                .map_err(|e| io::Error::other(qqmusic_tui::redact(&e.to_string())))?;
+            while let Some(res) = events.next().await {
+                match res {
+                    Ok(ev) => match ev.event {
+                        QrCodeLoginEvent::Done => {
+                            let _ = std::fs::remove_file(&qr_path);
+                            if let Some(cred) = ev.credential {
+                                qqmusic_tui::save_credential(&paths, &cred)?;
+                                if let Ok(mut ipc_client) = IpcClient::connect(&paths).await {
+                                    let _ = ipc_client.send(&Command::ReloadCredential { tag: None }).await;
+                                }
+                                emit_json_line(&serde_json::json!({ "event": "done", "musicid": cred.musicid }));
+                                return Ok(());
+                            }
+                        }
+                        QrCodeLoginEvent::Scan => {
+                            emit_json_line(&serde_json::json!({ "event": "status", "message": "请使用手机扫码" }));
+                        }
+                        QrCodeLoginEvent::Conf => {
+                            emit_json_line(&serde_json::json!({ "event": "status", "message": "已扫码，请在手机确认" }));
+                        }
+                        QrCodeLoginEvent::Timeout => {
+                            let _ = std::fs::remove_file(&qr_path);
+                            emit_json_line(&serde_json::json!({ "event": "error", "message": "二维码已过期，请重试" }));
+                            return Ok(());
+                        }
+                        QrCodeLoginEvent::Refuse => {
+                            let _ = std::fs::remove_file(&qr_path);
+                            emit_json_line(&serde_json::json!({ "event": "error", "message": "已在手机上取消登录" }));
+                            return Ok(());
+                        }
+                    },
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&qr_path);
+                        emit_json_line(&serde_json::json!({
+                            "event": "error",
+                            "message": qqmusic_tui::redact(&e.to_string())
+                        }));
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&qr_path);
+            return Ok(());
+        }
+        "logout" => {
+            qqmusic_tui::remove_credential(&paths)?;
+            if let Ok(mut client) = IpcClient::connect(&paths).await {
+                let _ = client.send(&Command::ReloadCredential { tag: None }).await;
+            }
+            println!("{}", serde_json::json!({ "ok": true }));
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let json_output = action == "status" && matches!(extra, Some("--json" | "-j"));
     let command = match action {
         "toggle" => Some(Command::Toggle),

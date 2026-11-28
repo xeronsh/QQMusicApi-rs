@@ -20,6 +20,8 @@
             cargoLock.lockFile = ./Cargo.lock;
 
             buildAndTestSubdir = "crates/qqmusic-tui";
+            buildNoDefaultFeatures = true;
+            buildFeatures = [ "media-controls" ];
 
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = [ pkgs.alsa-lib ];
